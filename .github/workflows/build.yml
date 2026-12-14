@@ -71,15 +71,13 @@ env:
 jobs:
   build:
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 60
     permissions:
       contents: read
 
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        scheme: ["default", "rootless", "roothide", "bootstrap"]
+    # Single sequential job: macOS runner capacity is scarce, so build
+    # all four schemes in one job instead of four matrix jobs competing
+    # for runners. Artifacts are still split per scheme below.
 
     steps:
       - name: Checkout repository
@@ -144,57 +142,70 @@ jobs:
         run: |
           bash devkit/gen-managed-plist.sh
 
-      - name: Build package (${{ matrix.scheme }})
+      - name: Build all schemes sequentially
         run: |
-          source devkit/${{ matrix.scheme }}.sh
-          set -o pipefail
-          FINALPACKAGE=1 gmake clean package 2>&1 | tee "build-${{ matrix.scheme }}.log"
+          set +e
+          failed=""
+          for scheme in default rootless roothide bootstrap; do
+            echo "::group::Build package ($scheme)"
+            (
+              source "devkit/$scheme.sh"
+              FINALPACKAGE=1 gmake clean package
+            ) 2>&1 | tee "build-$scheme.log"
+            status=${PIPESTATUS[0]}
+            echo "::endgroup::"
 
-      - name: Surface build failure
-        if: failure()
-        run: |
-          tail -n 80 "build-${{ matrix.scheme }}.log" | grep -iE 'error:|fatal error|undefined symbols|ld: |\*\*\*' | head -20 | while IFS= read -r line; do echo "::error::$line"; done || true
+            mkdir -p "artifacts/dsym-$scheme" "artifacts/packages-$scheme"
+            if [ -d ".theos/obj" ]; then
+              find .theos/obj -name "*.dSYM" -exec cp -r {} "artifacts/dsym-$scheme/" \;
+            fi
+            # Move (not copy) packages out so the next scheme cannot
+            # pick up stale packages from this one.
+            if [ "$scheme" = "bootstrap" ]; then
+              mv packages/*.tipa "artifacts/packages-$scheme/" 2>/dev/null
+            else
+              mv packages/*.deb "artifacts/packages-$scheme/" 2>/dev/null
+            fi
 
-      - name: Upload build log
+            if [ "$status" -ne 0 ]; then
+              echo "::error::Scheme $scheme failed with exit code $status"
+              tail -n 80 "build-$scheme.log" | grep -iE 'error:|fatal error|undefined symbols|ld: |\*\*\*' | head -20 | while IFS= read -r line; do echo "::error::$scheme: $line"; done
+              failed="$failed $scheme"
+            elif [ -z "$(ls -A "artifacts/packages-$scheme")" ]; then
+              echo "::error::Scheme $scheme built but produced no package"
+              failed="$failed $scheme"
+            else
+              echo "Scheme $scheme OK: $(ls "artifacts/packages-$scheme")"
+            fi
+          done
+          if [ -n "$failed" ]; then
+            echo "::error::Failed schemes:$failed"
+            exit 1
+          fi
+          echo "All schemes built successfully"
+
+      - name: Upload build logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: build-log-${{ matrix.scheme }}
-          path: build-${{ matrix.scheme }}.log
+          name: build-logs
+          path: build-*.log
           if-no-files-found: ignore
 
-      - name: Prepare artifacts
-        run: |
-          # Create directories for artifacts
-          mkdir -p artifacts/dsym-${{ matrix.scheme }}
-          mkdir -p artifacts/packages-${{ matrix.scheme }}
-
-          # Copy dSYM files
-          if [ -d ".theos/obj" ]; then
-            find .theos/obj -name "*.dSYM" -exec cp -r {} artifacts/dsym-${{ matrix.scheme }}/ \;
-          fi
-
-          # Copy packages
-          if [ -d "packages" ]; then
-            if [ "${{ matrix.scheme }}" == "bootstrap" ]; then
-              cp -r packages/*.tipa artifacts/packages-${{ matrix.scheme }}/
-            else
-              cp -r packages/*.deb artifacts/packages-${{ matrix.scheme }}/
-            fi
-          fi
-
       - name: Upload dSYM artifacts
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: dsym-${{ matrix.scheme }}
-          path: artifacts/dsym-${{ matrix.scheme }}
+          name: dsym
+          path: artifacts/dsym-*
           if-no-files-found: warn
 
       - name: Upload package artifacts
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: packages-${{ matrix.scheme }}
-          path: artifacts/packages-${{ matrix.scheme }}
+          name: packages-all
+          path: artifacts/packages-*
           if-no-files-found: error
 
   release:
