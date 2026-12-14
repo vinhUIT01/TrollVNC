@@ -2,7 +2,7 @@ name: Build TrollVNC
 
 on:
   push:
-    branches: [release]
+    branches: [main, release]
   workflow_dispatch:
     inputs:
       is_managed:
@@ -71,8 +71,12 @@ env:
 jobs:
   build:
     runs-on: macos-15
+    timeout-minutes: 30
+    permissions:
+      contents: read
 
     strategy:
+      fail-fast: false
       matrix:
         scheme: ["default", "rootless", "roothide", "bootstrap"]
 
@@ -106,7 +110,7 @@ jobs:
       - name: Setup Xcode
         uses: maxim-lobanov/setup-xcode@v1
         with:
-          xcode-version: "16.2"
+          xcode-version: "16.4"
 
       - name: Generate Managed.plist (managed build)
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.is_managed == true }}
@@ -142,7 +146,21 @@ jobs:
       - name: Build package (${{ matrix.scheme }})
         run: |
           source devkit/${{ matrix.scheme }}.sh
-          FINALPACKAGE=1 gmake clean package
+          set -o pipefail
+          FINALPACKAGE=1 gmake clean package 2>&1 | tee "build-${{ matrix.scheme }}.log"
+
+      - name: Surface build failure
+        if: failure()
+        run: |
+          tail -n 80 "build-${{ matrix.scheme }}.log" | grep -iE 'error:|fatal error|undefined symbols|ld: |\*\*\*' | head -20 | while IFS= read -r line; do echo "::error::$line"; done || true
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ matrix.scheme }}
+          path: build-${{ matrix.scheme }}.log
+          if-no-files-found: ignore
 
       - name: Prepare artifacts
         run: |
@@ -176,12 +194,14 @@ jobs:
         with:
           name: packages-${{ matrix.scheme }}
           path: artifacts/packages-${{ matrix.scheme }}
-          if-no-files-found: warn
+          if-no-files-found: error
 
   release:
     if: github.event_name == 'push' && github.ref == 'refs/heads/release'
     needs: build
-    runs-on: macos-latest
+    runs-on: macos-15
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout repository
